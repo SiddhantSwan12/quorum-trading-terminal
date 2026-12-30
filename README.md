@@ -1,58 +1,92 @@
-# Quorum, a trading terminal on TradingAgents
+# Quorum
 
-Deployment configuration and current status are documented in [DEPLOYMENT.md](DEPLOYMENT.md).
+A paper-trading terminal for US (NYSE, Nasdaq) and Indian (NSE, BSE) stocks, with live charts, a
+risk-checked order ticket, backtesting, and multi-agent stock research.
 
-## Company research additions
+**[Open the live demo](https://quorum-terminal.vercel.app)** · [Deployment notes](DEPLOYMENT.md)
 
-- **Company page → Documents → Annual reports:** automatically discovers published report links, grouped by year with newest first. Indian `.NS`/`.BO` companies use Screener's public company index and link directly to BSE/NSE originals. US companies use SEC EDGAR annual filings (10-K, 20-F, 40-F and amendments); configure `SEC_USER_AGENT` with a contact email. `GET /api/companies/{symbol}/reports` caches successful indexes for 24 hours and retains saved links with a warning during source outages. Coverage depends on the public provider; no report URLs or missing years are fabricated. Opening a link does not import its contents for agent analysis.
-- **Your attached documents:** upload a text PDF (up to 20 MB/600 pages), or import a direct public HTTPS PDF link. Attach its title, type, reporting period and publication date. Search text and open the original at an exact PDF page. Check the reports to include in the next TradingAgents run; the run confirmation names that selected excerpts go to the configured LLM. Supplied passages and verified page references remain attached to the saved run. Future-dated/undated reports cannot enter a dated analysis. Removing a library entry archives it; originals remain available to earlier citations.
-- **Persistent alerts:** existing browser alerts migrate to SQLite on connection. The backend checks prices, results dates and completed agent ratings without an open browser. Keep the Python process running: monitoring stops with it, while conditions and fired history survive restarts. Price checks use delayed Yahoo quotes with trade timestamps and wait when the latest trade is over 30 minutes old. The Alerts screen shows connection, source errors and last checks. Email/webhook delivery is not included.
-- **Financials → Ratios:** annual ROE/ROCE, leverage, liquidity, working-capital cycles and cash conversion, computed from available statements. Missing inputs stay unavailable. Indian P&L can request NSE standalone or consolidated series explicitly; that selector applies only to income statements, does not replace the blended history, and never substitutes the other basis. FII/DII breakdown is still unavailable.
-- **Research lab (`#/lab`):** a long-or-cash SMA crossover backtest with next-session-open execution, fees, slippage, date windows, equity/benchmark, drawdown and a hypothetical fill ledger. Two/four-chart layouts share interval/range/style/indicators and link pan/zoom across overlapping time ranges. Crosshairs and price scales remain independent. Backtests do not submit orders or change the paper account.
+> The demo's free server sleeps when nobody is using it, so the first visit can take a minute or more
+> while it connects to live data. Prices come from Yahoo Finance and can be delayed.
 
-Install updated backend requirements before using documents: `python -m pip install -r server/requirements.txt`. Restart an already running Python backend to load the new routes. No additional API key is needed for local document upload/search; a confirmed agent run still uses the existing LLM provider.
+![Overview: watchlist, RELIANCE candlestick chart and the order ticket with its stop, risk sizing and pre-trade checks](docs/images/overview.png)
 
-Report limitations: scanned pages require a separately OCR-processed PDF; discovery of issuer URLs is not automatic. Agent Reach can find public source links for import, but is not an application runtime dependency. Document search is page-text keyword ranking and agents receive a bounded set of excerpts, not an exhaustive reading of every attached PDF. Citation links verify the supplied source/page identity; they do not automatically prove a generated claim.
+## What it does
 
-Feature checks: `python -m unittest discover -s server -p "test_*.py" -v` and `node --test terminal/src/lib/backtest.test.js`. Browser QA scripts and results are in `.taste-skill/`.
+- **Live prices** for US and Indian stocks, with intraday and daily charts, indicators and drawing tools.
+- **Paper orders**, market or limit, with positions, P&L and a trade journal. Nothing is sent to a broker.
+- **Risk checks before every buy**: size from a risk budget and a stop, then check position and sector
+  limits, the day's loss, losing streaks and cash.
+- **Backtesting** for a moving-average crossover, with Indian delivery charges and slippage included.
+- **Price alerts** checked by the server, which ignores quotes more than 30 minutes old.
+- **Company research**: annual reports, PDF search, fundamentals, and the
+  [TradingAgents](https://github.com/TauricResearch/TradingAgents) multi-agent pipeline.
 
-A dark data-terminal for stock traders who keep it open all day, covering **US (NYSE, Nasdaq)**
-and **Indian (NSE, BSE)** listings, with the
-[TradingAgents](https://github.com/TauricResearch/TradingAgents) multi-agent pipeline wired into
-every symbol's page.
+### Company page
 
+![Company page for Reliance Industries: last price, chart and session figures](docs/images/company.png)
+
+### Research lab
+
+![Research lab: a 20/50 moving-average backtest on RELIANCE compared with buy and hold](docs/images/research-lab.png)
+
+*Screenshots of the live demo, 30 December 2026.*
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["React terminal<br/>(Vercel)"] -->|REST| B["FastAPI server<br/>(Render)"]
+  B --> C["Yahoo Finance"]
+  B --> D["SEC EDGAR, NSE"]
+  B --> E[("SQLite")]
+  B --> F["TradingAgents<br/>(needs an LLM key)"]
 ```
-Trading_agent/
-├─ terminal/        the web app: React 18 + Vite 6 + Tailwind 4, no chart library
-├─ server/          optional FastAPI bridge: Yahoo Finance bars and live TradingAgents runs
-└─ TradingAgents/   the upstream framework, cloned as-is (python package)
-```
 
-## Run the terminal
+| Folder | Contents |
+| --- | --- |
+| `terminal/` | The web app: React 18, Vite 6, Tailwind 4, TradingView Lightweight Charts |
+| `server/` | The FastAPI server: prices, fundamentals, screener, alerts, documents and agent runs |
+| `TradingAgents/` | The open-source framework by Tauric Research, included under its own [licence](TradingAgents/LICENSE) |
+
+The server caches Yahoo's responses and pauses for five minutes if Yahoo limits it. The hosted site
+shows "Connecting to live data…" until prices load, and labels any simulated prices.
+
+## What works on the live demo
+
+| Feature | Live demo | Run locally |
+| --- | --- | --- |
+| Prices, charts, paper orders, backtests | Yes | Yes |
+| Screener, fundamentals, real bid and ask, companies outside the built-in list | Not at present: Yahoo rejects these requests from the host | Yes, when Yahoo allows it |
+| Agent research runs | Off: no LLM key is set on the public server | Yes, with your own key |
+| Kronos price projection | Off | Optional, needs PyTorch |
+
+## Run it locally
+
+You need Node 20 or later and Python 3.11 or later.
 
 ```bash
+# 1. The server
+pip install -r server/requirements.txt
+python -m uvicorn server.app:app --port 8000 --reload
+
+# 2. The web app, in a second terminal
 cd terminal
 npm install
 npm run dev          # http://localhost:5173
 ```
 
-Without the server it runs on a **simulated feed**: a seeded 260-session history per symbol, a
-replay of the last session when a market is closed and live-looking ticks when it is open, in each
-exchange's own hours (09:30–16:00 New York, 09:15–15:30 Mumbai). Prices are plausible samples, not
-real quotes. The paper account starts empty: every fill and every agent run is your own.
+Prices need no API key. Without the server, the web app runs on simulated prices.
 
-## Connect real prices and real agent runs
+### Turn on agent runs
 
 ```bash
-pip install -r server/requirements.txt
-pip install -e TradingAgents            # TradingAgents needs Python 3.11+
-cp server/.env.example server/.env      # one LLM key, and TRADINGAGENTS_LLM_PROVIDER to match it
-python -m uvicorn server.app:app --port 8000 --reload
+pip install -e TradingAgents
+cp server/.env.example server/.env      # then add one LLM key
 ```
 
 `server/.env` picks the provider and models (`TRADINGAGENTS_LLM_PROVIDER=anthropic` with
 `claude-opus-5-5` / `claude-sonnet-5`, or `openai` with its defaults); a key already set in the
-Windows environment is used without copying it into the file. Keep `npm run dev` running; Vite
+system environment is used without copying it into the file. Keep `npm run dev` running; Vite
 proxies `/api` to the server. `GET /api/health` reports what the server found.
 On OpenAI's no-payment tier each model allows 50 requests a day, and a run makes about 16 calls (12 on
 the quick model, 4 on the deep one), so a day holds about three runs. The per-minute token caps differ:
@@ -71,7 +105,15 @@ lets a run that stops part-way resume at its last finished step. With the server
 Yahoo rate-limits a machine that calls it too fast. If that happens the top bar says "Simulated;
 live feed retrying" and the terminal reconnects by itself once the block clears (usually minutes).
 
-## Screens
+## Tests
+
+```bash
+pip install httpx      # used by the API tests
+python -m unittest discover -s server -p "test_*.py"
+node --test terminal/src/lib/backtest.test.js terminal/src/data/account.test.js
+```
+
+## Screens in detail
 
 | Screen | What it answers | Route |
 | --- | --- | --- |
@@ -159,6 +201,16 @@ desktop notification. The page also lists the next results date for every holdin
 **Journal** (`#/journal`): every closed trade with its realised result and a lesson, every open
 position with its thesis, a weekly review, best and worst, and the latest lessons.
 
+## Company research
+
+- **Company page → Documents → Annual reports:** automatically discovers published report links, grouped by year with newest first. Indian `.NS`/`.BO` companies use Screener's public company index and link directly to BSE/NSE originals. US companies use SEC EDGAR annual filings (10-K, 20-F, 40-F and amendments); configure `SEC_USER_AGENT` with a contact email. `GET /api/companies/{symbol}/reports` caches successful indexes for 24 hours and retains saved links with a warning during source outages. Coverage depends on the public provider; no report URLs or missing years are fabricated. Opening a link does not import its contents for agent analysis.
+- **Your attached documents:** upload a text PDF (up to 20 MB/600 pages), or import a direct public HTTPS PDF link. Attach its title, type, reporting period and publication date. Search text and open the original at an exact PDF page. Check the reports to include in the next TradingAgents run; the run confirmation names that selected excerpts go to the configured LLM. Supplied passages and verified page references remain attached to the saved run. Future-dated/undated reports cannot enter a dated analysis. Removing a library entry archives it; originals remain available to earlier citations.
+- **Persistent alerts:** existing browser alerts migrate to SQLite on connection. The backend checks prices, results dates and completed agent ratings without an open browser. Keep the Python process running: monitoring stops with it, while conditions and fired history survive restarts. Price checks use delayed Yahoo quotes with trade timestamps and wait when the latest trade is over 30 minutes old. The Alerts screen shows connection, source errors and last checks. Email/webhook delivery is not included.
+- **Financials → Ratios:** annual ROE/ROCE, leverage, liquidity, working-capital cycles and cash conversion, computed from available statements. Missing inputs stay unavailable. Indian P&L can request NSE standalone or consolidated series explicitly; that selector applies only to income statements, does not replace the blended history, and never substitutes the other basis. FII/DII breakdown is still unavailable.
+- **Research lab (`#/lab`):** a long-or-cash SMA crossover backtest with next-session-open execution, fees, slippage, date windows, equity/benchmark, drawdown and a hypothetical fill ledger. Two/four-chart layouts share interval/range/style/indicators and link pan/zoom across overlapping time ranges. Crosshairs and price scales remain independent. Backtests do not submit orders or change the paper account.
+
+Report limitations: scanned pages require a separately OCR-processed PDF; discovery of issuer URLs is not automatic. Agent Reach can find public source links for import, but is not an application runtime dependency. Document search is page-text keyword ranking and agents receive a bounded set of excerpts, not an exhaustive reading of every attached PDF. Citation links verify the supplied source/page identity; they do not automatically prove a generated claim.
+
 ## Add symbols
 
 Edit `terminal/src/data/universe.js`. A row needs the Yahoo ticker (`RELIANCE.NS`, `ASIANPAINT.BO`,
@@ -167,7 +219,7 @@ average volume. The order of the list is the default watchlist per market.
 
 ## Design
 
-Built with the data-terminal style from the taste-skill app sheet (seed 1195622558): cards darker
+Built with the data-terminal style from the taste-skill app sheet: cards darker
 than the ground, every selection the same 1px accent line, every figure in IBM Plex Mono with
 tabular digits, signs in the text. Colour is reserved for the "what moved today" columns, the
 headline change, and the two sides of the book. Panels carry no shadow: they are darker than the
@@ -178,5 +230,10 @@ reports are set in Source Serif 4, so the desk's written judgment reads apart fr
 chrome (Public Sans) and its tape (IBM Plex Mono). The bull and the bear, and the three risk
 analysts, are read side by side, the way they argued.
 
-TradingAgents is a research framework; nothing here is financial, investment or trading advice.
-Paper orders never leave the browser.
+## Credits
+
+Agent research is by [TradingAgents](https://github.com/TauricResearch/TradingAgents), price projections by
+[Kronos](https://github.com/shiyu-coder/Kronos) (MIT), and charts by
+[Lightweight Charts](https://github.com/tradingview/lightweight-charts) (Apache-2.0).
+
+Quorum is a research and learning project. Nothing here is financial, investment or trading advice.
