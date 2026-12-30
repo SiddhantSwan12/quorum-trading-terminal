@@ -17,9 +17,12 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import traceback
 import uuid
@@ -185,13 +188,6 @@ def _cached(symbol: str, part: str, fetch):
     return frame
 
 
-def _priced(frame):
-    """The rows with a complete set of prices; a missing volume counts as zero."""
-    if frame.empty:
-        return frame
-    return frame.dropna(subset=["Open", "High", "Low", "Close"]).fillna({"Volume": 0})
-
-
 def _bars(symbol: str):
     """Daily history for a year, today's five-minute bars and the last week's half-hour closes."""
     t = yf.Ticker(symbol)
@@ -204,13 +200,13 @@ def _bars(symbol: str):
     # Today's bars, or the last session's when the market is closed.
     intra = _cached(symbol, "intra", lambda: t.history(period="5d", interval="5m", auto_adjust=False, prepost=False))
     week = _cached(symbol, "week", lambda: t.history(period="7d", interval="30m", auto_adjust=False, prepost=False))
-    # Yahoo leaves blank rows for thinly traded listings; NaN is not valid JSON, so skip them.
-    daily, intra, week = (_priced(frame) for frame in (daily, intra, week))
+    # Yahoo leaves a blank (NaN) row now and then; one would make the whole response unserialisable.
+    daily, intra, week = (f.dropna(subset=["Open", "High", "Low", "Close"]) for f in (daily, intra, week))
     if daily.empty:
         raise HTTPException(404, f"Yahoo Finance has no history for {symbol}")
     daily_rows = [
         {"date": idx.strftime("%Y-%m-%d"), "o": round(float(r.Open), 2), "h": round(float(r.High), 2),
-         "l": round(float(r.Low), 2), "c": round(float(r.Close), 2), "v": int(r.Volume)}
+         "l": round(float(r.Low), 2), "c": round(float(r.Close), 2), "v": int(r.Volume) if r.Volume == r.Volume else 0}
         for idx, r in daily.iterrows()
     ]
     session_date = None
@@ -220,7 +216,7 @@ def _bars(symbol: str):
         session_date = intra.index[-1].strftime("%Y-%m-%d")
         for idx, r in intra[intra.index.strftime("%Y-%m-%d") == session_date].iterrows():
             bars.append({"t": idx.hour * 60 + idx.minute, "o": round(float(r.Open), 2), "h": round(float(r.High), 2),
-                         "l": round(float(r.Low), 2), "c": round(float(r.Close), 2), "v": int(r.Volume)})
+                         "l": round(float(r.Low), 2), "c": round(float(r.Close), 2), "v": int(r.Volume) if r.Volume == r.Volume else 0})
     # The prior close is the last daily close before the session shown.
     prev_rows = [d for d in daily_rows if session_date is None or d["date"] < session_date]
     prev_close = prev_rows[-1]["c"] if prev_rows else daily_rows[-1]["c"]
@@ -231,7 +227,7 @@ def _bars(symbol: str):
         for day, grp in week.groupby(week.index.strftime("%Y-%m-%d")):
             if session_date and day >= session_date:
                 continue
-            week30[day] = {"closes": [round(float(c), 2) for c in grp.Close], "vols": [int(v) for v in grp.Volume]}
+            week30[day] = {"closes": [round(float(c), 2) for c in grp.Close], "vols": [int(v) if v == v else 0 for v in grp.Volume]}
     open_h, open_m = MARKETS[mk]["open"]
     close_h, close_m = MARKETS[mk]["close"]
     live_sec = now.hour * 3600 + now.minute * 60 + now.second
@@ -316,6 +312,82 @@ def quote(symbol: str):
     bid, ask = info.get("bid"), info.get("ask")
     return {"symbol": symbol, "bid": bid or None, "ask": ask or None, "bidSize": info.get("bidSize"), "askSize": info.get("askSize"),
             "last": info.get("currentPrice") or info.get("regularMarketPrice"), "asOf": datetime.utcnow().isoformat()}
+
+
+# ---------------------------------------------------------------- batch live prices
+
+# Yahoo's spark endpoint: today's five-minute closes for up to 20 symbols in one call, where /api/market
+# costs a call per symbol. Closes only, no per-bar OHLCV, so the
+# terminal still takes full bars from /api/market now and then. Idea from Market Lab (MIT, sm/feed.py).
+SPARK_URL = "https://query2.finance.yahoo.com/v7/finance/spark?symbols={}&range=1d&interval=5m"
+SPARK_CHUNK = 20
+SPARK_MAX = 100
+TTL["spark"] = 30
+SYMBOL_OK = re.compile(r"^[A-Za-z0-9.^=&-]{1,24}$")
+
+
+def _spark_rows(payload: dict) -> dict:
+    """Parse a spark response into {symbol: live row}: the regular session's closes as exchange-local minutes."""
+    out = {}
+    for res in (payload.get("spark") or {}).get("result") or []:
+        r = (res.get("response") or [None])[0]
+        sym = res.get("symbol")
+        if not r or not sym or not r.get("timestamp"):
+            continue
+        mk = market_of(sym)
+        tz = MARKETS[mk]["tz"]
+        open_m = MARKETS[mk]["open"][0] * 60 + MARKETS[mk]["open"][1]
+        close_m = MARKETS[mk]["close"][0] * 60 + MARKETS[mk]["close"][1]
+        closes = ((r.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+        points = []
+        for ts, c in zip(r["timestamp"], closes):
+            if c is None or c != c:
+                continue
+            local = datetime.fromtimestamp(ts, tz)
+            points.append((local.strftime("%Y-%m-%d"), local.hour * 60 + local.minute, round(float(c), 2)))
+        if not points:
+            continue
+        session = points[-1][0]
+        bars = [{"t": t, "c": c} for d, t, c in points if d == session and open_m <= t < close_m]
+        out[sym] = {"symbol": sym, "sessionDate": session, "bars": bars}
+    return out
+
+
+def _spark_fetch(symbols: list) -> dict:
+    url = SPARK_URL.format(",".join(urllib.parse.quote(s) for s in symbols))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return _spark_rows(json.loads(resp.read()))
+
+
+@app.get("/api/live")
+def live(symbols: str):
+    """Today's price and five-minute closes for many symbols, about one Yahoo call per 20 symbols."""
+    wanted = list(dict.fromkeys(s.strip() for s in symbols.split(",") if s.strip()))
+    if not wanted or len(wanted) > SPARK_MAX or not all(SYMBOL_OK.match(s) for s in wanted):
+        raise HTTPException(400, f"symbols must be 1 to {SPARK_MAX} tickers, comma-separated")
+    now = time.time()
+    rows, stale = {}, []
+    with CACHE_LOCK:
+        for s in wanted:
+            hit = CACHE.get((s, "spark"))
+            if hit and now - hit[0] < TTL["spark"]:
+                rows[s] = hit[1]
+            else:
+                stale.append(s)
+    for i in range(0, len(stale), SPARK_CHUNK):
+        chunk = stale[i:i + SPARK_CHUNK]
+        try:
+            got = _call_yahoo(lambda: _spark_fetch(chunk))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(502, f"Yahoo Finance batch prices failed: {exc}") from exc
+        with CACHE_LOCK:
+            for s, row in got.items():
+                CACHE[(s, "spark")] = (now, row)
+        rows.update(got)
+    return {"rows": [rows[s] for s in wanted if s in rows], "missing": [s for s in wanted if s not in rows]}
 
 
 # ---------------------------------------------------------------- search and profile
