@@ -185,6 +185,13 @@ def _cached(symbol: str, part: str, fetch):
     return frame
 
 
+def _priced(frame):
+    """The rows with a complete set of prices; a missing volume counts as zero."""
+    if frame.empty:
+        return frame
+    return frame.dropna(subset=["Open", "High", "Low", "Close"]).fillna({"Volume": 0})
+
+
 def _bars(symbol: str):
     """Daily history for a year, today's five-minute bars and the last week's half-hour closes."""
     t = yf.Ticker(symbol)
@@ -197,6 +204,10 @@ def _bars(symbol: str):
     # Today's bars, or the last session's when the market is closed.
     intra = _cached(symbol, "intra", lambda: t.history(period="5d", interval="5m", auto_adjust=False, prepost=False))
     week = _cached(symbol, "week", lambda: t.history(period="7d", interval="30m", auto_adjust=False, prepost=False))
+    # Yahoo leaves blank rows for thinly traded listings; NaN is not valid JSON, so skip them.
+    daily, intra, week = (_priced(frame) for frame in (daily, intra, week))
+    if daily.empty:
+        raise HTTPException(404, f"Yahoo Finance has no history for {symbol}")
     daily_rows = [
         {"date": idx.strftime("%Y-%m-%d"), "o": round(float(r.Open), 2), "h": round(float(r.High), 2),
          "l": round(float(r.Low), 2), "c": round(float(r.Close), 2), "v": int(r.Volume)}
